@@ -17,8 +17,11 @@ use std::time::{Duration, Instant};
 const SIGHUP: c_int = 1;
 const SIGINT: c_int = 2;
 const SIGKILL: c_int = 9;
+const SIGUSR2: c_int = 12;
 const SIGTERM: c_int = 15;
 const SIGCHLD: c_int = 17;
+const RB_AUTOBOOT: c_int = 0x0123_4567u32 as c_int;
+const RB_POWER_OFF: c_int = 0x4321_fedcu32 as c_int;
 const SIG_BLOCK: c_int = 0;
 const EPOLLIN: u32 = 0x001;
 const EPOLL_CTL_ADD: c_int = 1;
@@ -83,6 +86,8 @@ unsafe extern "C" {
     fn close(fd: c_int) -> c_int;
     fn dup(fd: c_int) -> c_int;
     fn killpg(pgrp: c_int, sig: c_int) -> c_int;
+    fn sync();
+    fn reboot(cmd: c_int) -> c_int;
 }
 
 struct Sv {
@@ -564,6 +569,7 @@ fn main() {
         let mut mask = SigSet { val: [0; 16] };
         sigemptyset(&mut mask);
         sigaddset(&mut mask, SIGCHLD);
+        sigaddset(&mut mask, SIGUSR2);
         sigaddset(&mut mask, SIGTERM);
         sigaddset(&mut mask, SIGINT);
         sigprocmask(SIG_BLOCK, &mask, std::ptr::null_mut());
@@ -609,10 +615,19 @@ fn main() {
                     while read(sfd, (&mut info as *mut SignalfdSiginfo).cast(), sz) == sz as isize {
                         match info.ssi_signo as c_int {
                             SIGCHLD => reap(&mut svs, &mut pids, &log_dir, false),
-                            SIGTERM | SIGINT => {
+                            SIGTERM | SIGINT | SIGUSR2 => {
                                 stop_all(&mut svs, &mut pids, &log_dir);
                                 if is_exec(&stage3) {
                                     let _ = build_cmd(&stage3, &log_dir.join("stage3.log")).status();
+                                }
+                                if std::process::id() == 1 {
+                                    sync();
+                                    let cmd = if info.ssi_signo as c_int == SIGINT {
+                                        RB_AUTOBOOT
+                                    } else {
+                                        RB_POWER_OFF
+                                    };
+                                    reboot(cmd);
                                 }
                                 return;
                             }
