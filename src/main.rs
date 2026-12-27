@@ -20,8 +20,6 @@ const SIGKILL: c_int = 9;
 const SIGUSR2: c_int = 12;
 const SIGTERM: c_int = 15;
 const SIGCHLD: c_int = 17;
-const RB_AUTOBOOT: c_int = 0x0123_4567u32 as c_int;
-const RB_POWER_OFF: c_int = 0x4321_fedcu32 as c_int;
 const SIG_BLOCK: c_int = 0;
 const EPOLLIN: u32 = 0x001;
 const EPOLL_CTL_ADD: c_int = 1;
@@ -40,6 +38,8 @@ const O_CLOEXEC: c_int = 0o2000000;
 const WNOHANG: c_int = 1;
 const MAX_BACKOFF_MS: u64 = 10_000;
 const CTRL_BASE: u64 = 100;
+const RB_AUTOBOOT: c_int = 0x0123_4567u32 as c_int;
+const RB_POWER_OFF: c_int = 0x4321_fedcu32 as c_int;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -47,6 +47,15 @@ struct SigSet {
     val: [u64; 16],
 }
 
+#[cfg(target_arch = "x86_64")]
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct EpollEvent {
+    events: u32,
+    data: u64,
+}
+
+#[cfg(not(target_arch = "x86_64"))]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct EpollEvent {
@@ -59,6 +68,8 @@ struct SignalfdSiginfo {
     ssi_signo: u32,
     _pad: [u8; 124],
 }
+
+const _: [(); 128] = [(); mem::size_of::<SignalfdSiginfo>()];
 
 #[repr(C)]
 struct InotifyEvent {
@@ -95,8 +106,10 @@ struct Sv {
     name: String,
     dir: PathBuf,
     pgid: Option<c_int>,
+    finish_pgid: Option<c_int>,
     log_pgid: Option<c_int>,
     log_write_fd: c_int,
+    ctrl_id: u64,
     ctrl_fd: c_int,
     want_up: bool,
     run_once: bool,
@@ -119,27 +132,6 @@ fn exit_code(raw_status: c_int) -> i32 {
     }
 }
 
-fn open_control_fifo(dir: &Path, epfd: c_int, idx: usize) -> c_int {
-    let sup = dir.join("supervise");
-    let _ = fs::create_dir_all(&sup);
-    let fifo = sup.join("control");
-    let Ok(c_fifo) = CString::new(fifo.to_string_lossy().as_bytes()) else {
-        return -1;
-    };
-    unsafe {
-        mkfifo(c_fifo.as_ptr(), 0o600);
-        let fd = open(c_fifo.as_ptr(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
-        if fd >= 0 {
-            let mut ev = EpollEvent {
-                events: EPOLLIN,
-                data: CTRL_BASE + idx as u64,
-            };
-            epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &mut ev);
-        }
-        fd
-    }
-}
-
 fn write_stat(dir: &Path, state: &str, pid: Option<c_int>) {
     let sup = dir.join("supervise");
     let _ = fs::create_dir_all(&sup);
@@ -155,6 +147,27 @@ fn write_stat(dir: &Path, state: &str, pid: Option<c_int>) {
     }
 }
 
+fn open_control_fifo(dir: &Path, epfd: c_int, ctrl_id: u64) -> c_int {
+    let sup = dir.join("supervise");
+    let _ = fs::create_dir_all(&sup);
+    let fifo = sup.join("control");
+    let Ok(c_fifo) = CString::new(fifo.to_string_lossy().as_bytes()) else {
+        return -1;
+    };
+    unsafe {
+        mkfifo(c_fifo.as_ptr(), 0o600);
+        let fd = open(c_fifo.as_ptr(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        if fd >= 0 {
+            let mut ev = EpollEvent {
+                events: EPOLLIN,
+                data: CTRL_BASE + ctrl_id,
+            };
+            epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &mut ev);
+        }
+        fd
+    }
+}
+
 fn build_cmd(bin: &Path, log_file: &Path) -> Command {
     let mut cmd = Command::new(bin);
     cmd.stdin(Stdio::null()).process_group(0);
@@ -166,9 +179,53 @@ fn build_cmd(bin: &Path, log_file: &Path) -> Command {
     cmd
 }
 
+fn run_stage_bounded(bin: &Path, log_file: &Path, limit: Duration) {
+    if !is_exec(bin) {
+        return;
+    }
+    let Ok(mut child) = build_cmd(bin, log_file).spawn() else {
+        return;
+    };
+    let pgid = child.id() as c_int;
+    let deadline = Instant::now() + limit;
+    let mut escalated = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    unsafe {
+                        killpg(pgid, if escalated { SIGKILL } else { SIGTERM });
+                    }
+                    if escalated {
+                        let _ = child.wait();
+                        break;
+                    }
+                    escalated = true;
+                    thread::sleep(Duration::from_millis(200));
+                } else {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+}
+
+fn dup_stdio(fd: c_int) -> Option<Stdio> {
+    if fd < 0 {
+        return None;
+    }
+    let d = unsafe { dup(fd) };
+    if d < 0 {
+        None
+    } else {
+        Some(unsafe { Stdio::from_raw_fd(d) })
+    }
+}
+
 fn start_sv(idx: usize, svs: &mut [Sv], pids: &mut HashMap<c_int, usize>, log_dir: &Path) {
     let run_file = svs[idx].dir.join("run");
-    if !is_exec(&run_file) {
+    if !is_exec(&run_file) || svs[idx].finish_pgid.is_some() {
         return;
     }
     let log_run = svs[idx].dir.join("log").join("run");
@@ -194,14 +251,10 @@ fn start_sv(idx: usize, svs: &mut [Sv], pids: &mut HashMap<c_int, usize>, log_di
                 }
             }
         }
-        let dup_out = if svs[idx].log_write_fd >= 0 {
-            unsafe { dup(svs[idx].log_write_fd) }
-        } else {
-            -1
-        };
-        if dup_out >= 0 {
-            let sv_out = unsafe { Stdio::from_raw_fd(dup_out) };
-            let sv_err = unsafe { Stdio::from_raw_fd(dup(svs[idx].log_write_fd)) };
+        if let (Some(sv_out), Some(sv_err)) = (
+            dup_stdio(svs[idx].log_write_fd),
+            dup_stdio(svs[idx].log_write_fd),
+        ) {
             Command::new(&run_file)
                 .stdin(Stdio::null())
                 .stdout(sv_out)
@@ -217,17 +270,44 @@ fn start_sv(idx: usize, svs: &mut [Sv], pids: &mut HashMap<c_int, usize>, log_di
         build_cmd(&run_file, &log_file).spawn()
     };
     if let Ok(child) = child_res {
-        let pid = child.id() as c_int;
-        svs[idx].pgid = Some(pid);
+        let pid = child.id();
+        boot::cgroup_attach(&svs[idx].name, pid);
+        svs[idx].pgid = Some(pid as c_int);
         svs[idx].restart_at = None;
-        pids.insert(pid, idx);
-        write_stat(&svs[idx].dir, "run", Some(pid));
+        pids.insert(pid as c_int, idx);
+        write_stat(&svs[idx].dir, "run", Some(pid as c_int));
+    }
+}
+
+fn schedule_restart(sv: &mut Sv, stopping: bool) {
+    if !stopping && !sv.removed && sv.want_up {
+        let shift = sv.failures.min(6);
+        let delay = (250u64 << shift).min(MAX_BACKOFF_MS);
+        sv.failures = sv.failures.saturating_add(1);
+        sv.restart_at = Some(Instant::now() + Duration::from_millis(delay));
+    }
+}
+
+fn terminate_sv(sv: &Sv, sig: c_int) {
+    if sig == SIGKILL && boot::cgroup_kill(&sv.name) {
+        return;
+    }
+    if let Some(pgid) = sv.pgid {
+        unsafe {
+            killpg(pgid, sig);
+        }
+    }
+    if let Some(fpgid) = sv.finish_pgid {
+        unsafe {
+            killpg(fpgid, sig);
+        }
     }
 }
 
 fn register_dir(
     dir: &Path,
     epfd: c_int,
+    next_ctrl_id: &mut u64,
     svs: &mut Vec<Sv>,
     pids: &mut HashMap<c_int, usize>,
     log_dir: &Path,
@@ -253,14 +333,18 @@ fn register_dir(
         return;
     }
 
+    let ctrl_id = *next_ctrl_id;
+    *next_ctrl_id += 1;
+    let ctrl_fd = open_control_fifo(dir, epfd, ctrl_id);
     let idx = svs.len();
-    let ctrl_fd = open_control_fifo(dir, epfd, idx);
     svs.push(Sv {
         name,
         dir: dir.to_path_buf(),
         pgid: None,
+        finish_pgid: None,
         log_pgid: None,
         log_write_fd: -1,
+        ctrl_id,
         ctrl_fd,
         want_up: !is_down && !is_once,
         run_once: is_once && !is_down,
@@ -307,9 +391,7 @@ fn handle_control(
                     svs[idx].restart_at = None;
                     if let Some(pgid) = svs[idx].pgid {
                         write_stat(&svs[idx].dir, "stopping", Some(pgid));
-                        unsafe {
-                            killpg(pgid, SIGTERM);
-                        }
+                        terminate_sv(&svs[idx], SIGTERM);
                     } else {
                         write_stat(&svs[idx].dir, "down", None);
                     }
@@ -321,20 +403,8 @@ fn handle_control(
                         start_sv(idx, svs, pids, log_dir);
                     }
                 }
-                b't' => {
-                    if let Some(pgid) = svs[idx].pgid {
-                        unsafe {
-                            killpg(pgid, SIGTERM);
-                        }
-                    }
-                }
-                b'h' => {
-                    if let Some(pgid) = svs[idx].pgid {
-                        unsafe {
-                            killpg(pgid, SIGHUP);
-                        }
-                    }
-                }
+                b't' => terminate_sv(&svs[idx], SIGTERM),
+                b'h' => terminate_sv(&svs[idx], SIGHUP),
                 _ => {}
             }
         }
@@ -352,24 +422,30 @@ fn reap(svs: &mut [Sv], pids: &mut HashMap<c_int, usize>, log_dir: &Path, stoppi
             svs[pos].log_pgid = None;
             continue;
         }
+        if let Some(pos) = svs.iter().position(|s| s.finish_pgid == Some(pid)) {
+            svs[pos].finish_pgid = None;
+            write_stat(&svs[pos].dir, "down", None);
+            schedule_restart(&mut svs[pos], stopping);
+            continue;
+        }
         if let Some(idx) = pids.remove(&pid) {
             svs[idx].pgid = None;
             svs[idx].run_once = false;
             let finish = svs[idx].dir.join("finish");
-            if is_exec(&finish) {
-                write_stat(&svs[idx].dir, "finish", None);
+            if !stopping && is_exec(&finish) {
                 let log_file = log_dir.join(format!("{}.log", svs[idx].name));
-                let _ = build_cmd(&finish, &log_file)
+                if let Ok(child) = build_cmd(&finish, &log_file)
                     .arg(exit_code(st).to_string())
-                    .status();
+                    .spawn()
+                {
+                    let fpid = child.id() as c_int;
+                    svs[idx].finish_pgid = Some(fpid);
+                    write_stat(&svs[idx].dir, "finish", Some(fpid));
+                    continue;
+                }
             }
             write_stat(&svs[idx].dir, "down", None);
-            if !stopping && !svs[idx].removed && svs[idx].want_up {
-                let shift = svs[idx].failures.min(6);
-                let delay = (250u64 << shift).min(MAX_BACKOFF_MS);
-                svs[idx].failures = svs[idx].failures.saturating_add(1);
-                svs[idx].restart_at = Some(Instant::now() + Duration::from_millis(delay));
-            }
+            schedule_restart(&mut svs[idx], stopping);
         }
     }
 }
@@ -377,6 +453,7 @@ fn reap(svs: &mut [Sv], pids: &mut HashMap<c_int, usize>, log_dir: &Path, stoppi
 fn handle_inotify(
     ifd: c_int,
     epfd: c_int,
+    next_ctrl_id: &mut u64,
     sv_dir: &Path,
     log_dir: &Path,
     svs: &mut Vec<Sv>,
@@ -398,17 +475,20 @@ fn handle_inotify(
                 if let Ok(cstr) = CStr::from_bytes_until_nul(&buf[name_off..next_off]) {
                     let name = cstr.to_string_lossy();
                     if (ev.mask & (IN_CREATE | IN_MOVED_TO)) != 0 {
-                        register_dir(&sv_dir.join(name.as_ref()), epfd, svs, pids, log_dir);
+                        register_dir(
+                            &sv_dir.join(name.as_ref()),
+                            epfd,
+                            next_ctrl_id,
+                            svs,
+                            pids,
+                            log_dir,
+                        );
                     } else if (ev.mask & (IN_DELETE | IN_MOVED_FROM)) != 0 {
                         if let Some(s) = svs.iter_mut().find(|s| s.name == name.as_ref()) {
                             s.removed = true;
                             s.want_up = false;
                             s.restart_at = None;
-                            if let Some(pgid) = s.pgid {
-                                unsafe {
-                                    killpg(pgid, SIGTERM);
-                                }
-                            }
+                            terminate_sv(s, SIGTERM);
                         }
                     }
                 }
@@ -427,26 +507,22 @@ fn next_timeout(svs: &[Sv]) -> c_int {
         .unwrap_or(-1)
 }
 
+fn any_active(svs: &[Sv], pids: &HashMap<c_int, usize>) -> bool {
+    !pids.is_empty() || svs.iter().any(|s| s.finish_pgid.is_some())
+}
+
 fn stop_all(svs: &mut [Sv], pids: &mut HashMap<c_int, usize>, log_dir: &Path) {
     for s in svs.iter() {
-        if let Some(pgid) = s.pgid {
-            unsafe {
-                killpg(pgid, SIGHUP);
-                killpg(pgid, SIGTERM);
-            }
-        }
+        terminate_sv(s, SIGHUP);
+        terminate_sv(s, SIGTERM);
     }
     let deadline = Instant::now() + Duration::from_millis(500);
-    while !pids.is_empty() && Instant::now() < deadline {
+    while any_active(svs, pids) && Instant::now() < deadline {
         reap(svs, pids, log_dir, true);
         thread::sleep(Duration::from_millis(10));
     }
     for s in svs.iter() {
-        if let Some(pgid) = s.pgid {
-            unsafe {
-                killpg(pgid, SIGKILL);
-            }
-        }
+        terminate_sv(s, SIGKILL);
     }
     reap(svs, pids, log_dir, true);
     for s in svs.iter_mut() {
@@ -462,20 +538,23 @@ fn stop_all(svs: &mut [Sv], pids: &mut HashMap<c_int, usize>, log_dir: &Path) {
             }
         }
     }
-    let log_deadline = Instant::now() + Duration::from_secs(2);
+    let log_deadline = Instant::now() + Duration::from_millis(500);
     while svs.iter().any(|s| s.log_pgid.is_some()) && Instant::now() < log_deadline {
         reap(svs, pids, log_dir, true);
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
 fn send_fifo(active: &Path, byte: u8) {
     let fifo = active.join("supervise").join("control");
-    let mut f = OpenOptions::new().write(true).open(&fifo).unwrap_or_else(|e| {
-        eprintln!("open {}: {e}", fifo.display());
+    let Ok(mut f) = OpenOptions::new().write(true).open(&fifo) else {
+        eprintln!("cannot open {}", fifo.display());
         std::process::exit(1);
-    });
-    f.write_all(&[byte]).expect("write control fifo");
+    };
+    if let Err(e) = f.write_all(&[byte]) {
+        eprintln!("write {}: {e}", fifo.display());
+        std::process::exit(1);
+    }
 }
 
 fn run_ctl(args: &[String]) {
@@ -483,13 +562,18 @@ fn run_ctl(args: &[String]) {
     if cmd == "poweroff" || cmd == "reboot" {
         let sig = if cmd == "reboot" { SIGINT } else { SIGUSR2 };
         if unsafe { kill(1, sig) } != 0 {
-            eprintln!("inizctl {cmd}: failed to signal PID 1: {}", std::io::Error::last_os_error());
+            eprintln!(
+                "inizctl {cmd}: failed to signal PID 1: {}",
+                std::io::Error::last_os_error()
+            );
             std::process::exit(1);
         }
         return;
     }
     if args.len() < 3 {
-        eprintln!("usage: inizctl <enable|disable|status|up|down|once|term|hup> <sv> [base_dir] | <poweroff|reboot>");
+        eprintln!(
+            "usage: inizctl <enable|disable|status|up|down|once|term|hup> <sv> [base_dir] | <poweroff|reboot>"
+        );
         std::process::exit(1);
     }
     let name = args[2].as_str();
@@ -505,7 +589,10 @@ fn run_ctl(args: &[String]) {
                 std::process::exit(1);
             }
             let _ = fs::remove_file(&active);
-            symlink(&avail, &active).expect("symlink service");
+            if let Err(e) = symlink(&avail, &active) {
+                eprintln!("symlink {}: {e}", active.display());
+                std::process::exit(1);
+            }
             println!("enabled {name}");
         }
         "disable" => {
@@ -542,7 +629,9 @@ fn run_ctl(args: &[String]) {
         "term" => send_fifo(&active, b't'),
         "hup" => send_fifo(&active, b'h'),
         _ => {
-            eprintln!("usage: inizctl <enable|disable|status|up|down|once|term|hup> <sv> [base_dir]");
+            eprintln!(
+                "usage: inizctl <enable|disable|status|up|down|once|term|hup> <sv> [base_dir] | <poweroff|reboot>"
+            );
             std::process::exit(1);
         }
     }
@@ -572,9 +661,7 @@ fn main() {
     boot::early_init("/run/iniz");
     let _ = fs::create_dir_all(&sv_dir);
     let _ = fs::create_dir_all(&log_dir);
-    if is_exec(&stage1) {
-        let _ = build_cmd(&stage1, &log_dir.join("stage1.log")).status();
-    }
+    run_stage_bounded(&stage1, &log_dir.join("stage1.log"), Duration::from_secs(10));
 
     unsafe {
         let mut mask = SigSet { val: [0; 16] };
@@ -609,15 +696,19 @@ fn main() {
             .collect();
         dirs.sort();
 
+        let mut next_ctrl_id = 0u64;
         let mut svs: Vec<Sv> = Vec::new();
         let mut pids: HashMap<c_int, usize> = HashMap::new();
         for dir in dirs {
-            register_dir(&dir, epfd, &mut svs, &mut pids, &log_dir);
+            register_dir(&dir, epfd, &mut next_ctrl_id, &mut svs, &mut pids, &log_dir);
         }
 
         if std::process::id() == 1 {
             let ready_ms = boot::mono_ms();
-            println!("INIZ_READY_MS={ready_ms} (userspace={}ms)", ready_ms.saturating_sub(pid1_enter_ms));
+            println!(
+                "INIZ_READY_MS={ready_ms} (userspace={}ms)",
+                ready_ms.saturating_sub(pid1_enter_ms)
+            );
         }
         let mut events = [EpollEvent { events: 0, data: 0 }; 8];
         loop {
@@ -632,9 +723,11 @@ fn main() {
                             SIGCHLD => reap(&mut svs, &mut pids, &log_dir, false),
                             SIGTERM | SIGINT | SIGUSR2 => {
                                 stop_all(&mut svs, &mut pids, &log_dir);
-                                if is_exec(&stage3) {
-                                    let _ = build_cmd(&stage3, &log_dir.join("stage3.log")).status();
-                                }
+                                run_stage_bounded(
+                                    &stage3,
+                                    &log_dir.join("stage3.log"),
+                                    Duration::from_secs(5),
+                                );
                                 if std::process::id() == 1 {
                                     sync();
                                     let cmd = if info.ssi_signo as c_int == SIGINT {
@@ -650,10 +743,18 @@ fn main() {
                         }
                     }
                 } else if tag == 2 {
-                    handle_inotify(ifd, epfd, &sv_dir, &log_dir, &mut svs, &mut pids);
+                    handle_inotify(
+                        ifd,
+                        epfd,
+                        &mut next_ctrl_id,
+                        &sv_dir,
+                        &log_dir,
+                        &mut svs,
+                        &mut pids,
+                    );
                 } else if tag >= CTRL_BASE {
-                    let idx = (tag - CTRL_BASE) as usize;
-                    if idx < svs.len() {
+                    let cid = tag - CTRL_BASE;
+                    if let Some(idx) = svs.iter().position(|s| s.ctrl_id == cid) {
                         handle_control(idx, &mut svs, &mut pids, &log_dir);
                     }
                 }
@@ -662,6 +763,7 @@ fn main() {
             for idx in 0..svs.len() {
                 if !svs[idx].removed
                     && svs[idx].want_up
+                    && svs[idx].finish_pgid.is_none()
                     && svs[idx].restart_at.is_some_and(|at| now >= at)
                 {
                     start_sv(idx, &mut svs, &mut pids, &log_dir);

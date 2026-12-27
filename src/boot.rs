@@ -1,7 +1,9 @@
 use std::ffi::{CString, c_char, c_int, c_long, c_ulong, c_void};
 use std::fs;
+use std::path::Path;
 
 const CLOCK_MONOTONIC: c_int = 1;
+pub const CGROUP_ROOT: &str = "/sys/fs/cgroup/iniz";
 
 #[repr(C)]
 struct Timespec {
@@ -49,7 +51,27 @@ pub fn early_init(run_dir: &str) {
         mount_fs("proc", "/proc", "proc");
         mount_fs("sysfs", "/sys", "sysfs");
         mount_fs("tmpfs", "/run", "tmpfs");
+        mount_fs("cgroup2", "/sys/fs/cgroup", "cgroup2");
+        let _ = fs::create_dir_all(CGROUP_ROOT);
     }
     let _ = fs::create_dir_all(run_dir);
     let _ = fs::write("/proc/sys/kernel/printk", b"1\n");
+}
+
+pub fn cgroup_attach(service: &str, pid: u32) {
+    if std::process::id() != 1 {
+        return;
+    }
+    let cg = Path::new(CGROUP_ROOT).join(service);
+    if fs::create_dir_all(&cg).is_ok() {
+        let _ = fs::write(cg.join("cgroup.procs"), format!("{pid}\n"));
+    }
+}
+
+pub fn cgroup_kill(service: &str) -> bool {
+    if std::process::id() != 1 {
+        return false;
+    }
+    let kill_file = Path::new(CGROUP_ROOT).join(service).join("cgroup.kill");
+    fs::write(kill_file, b"1\n").is_ok()
 }
