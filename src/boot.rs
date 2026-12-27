@@ -32,7 +32,16 @@ pub fn mono_ms() -> u64 {
     0
 }
 
-fn mount_fs(src: &str, target: &str, fstype: &str) {
+fn is_mounted(target: &str) -> bool {
+    fs::read_to_string("/proc/mounts")
+        .map(|s| s.lines().any(|l| l.split_whitespace().nth(1) == Some(target)))
+        .unwrap_or(false)
+}
+
+fn mount_if_missing(src: &str, target: &str, fstype: &str) {
+    if is_mounted(target) {
+        return;
+    }
     let _ = fs::create_dir_all(target);
     if let (Ok(s), Ok(t), Ok(f)) = (
         CString::new(src),
@@ -47,15 +56,14 @@ fn mount_fs(src: &str, target: &str, fstype: &str) {
 
 pub fn early_init(run_dir: &str) {
     if std::process::id() == 1 {
-        mount_fs("devtmpfs", "/dev", "devtmpfs");
-        mount_fs("proc", "/proc", "proc");
-        mount_fs("sysfs", "/sys", "sysfs");
-        mount_fs("tmpfs", "/run", "tmpfs");
-        mount_fs("cgroup2", "/sys/fs/cgroup", "cgroup2");
+        mount_if_missing("proc", "/proc", "proc");
+        mount_if_missing("devtmpfs", "/dev", "devtmpfs");
+        mount_if_missing("sysfs", "/sys", "sysfs");
+        mount_if_missing("tmpfs", "/run", "tmpfs");
+        mount_if_missing("cgroup2", "/sys/fs/cgroup", "cgroup2");
         let _ = fs::create_dir_all(CGROUP_ROOT);
     }
     let _ = fs::create_dir_all(run_dir);
-    let _ = fs::write("/proc/sys/kernel/printk", b"1\n");
 }
 
 pub fn cgroup_attach(service: &str, pid: u32) {
