@@ -85,6 +85,7 @@ unsafe extern "C" {
     fn pipe(fds: *mut c_int) -> c_int;
     fn close(fd: c_int) -> c_int;
     fn dup(fd: c_int) -> c_int;
+    fn kill(pid: c_int, sig: c_int) -> c_int;
     fn killpg(pgrp: c_int, sig: c_int) -> c_int;
     fn sync();
     fn reboot(cmd: c_int) -> c_int;
@@ -477,11 +478,19 @@ fn send_fifo(active: &Path, byte: u8) {
 }
 
 fn run_ctl(args: &[String]) {
+    let cmd = args.get(1).map(String::as_str).unwrap_or("");
+    if cmd == "poweroff" || cmd == "reboot" {
+        let sig = if cmd == "reboot" { SIGINT } else { SIGUSR2 };
+        if unsafe { kill(1, sig) } != 0 {
+            eprintln!("inizctl {cmd}: failed to signal PID 1: {}", std::io::Error::last_os_error());
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.len() < 3 {
-        eprintln!("usage: inizctl <enable|disable|status|up|down|once|term|hup> <sv> [base_dir]");
+        eprintln!("usage: inizctl <enable|disable|status|up|down|once|term|hup> <sv> [base_dir] | <poweroff|reboot>");
         std::process::exit(1);
     }
-    let cmd = args[1].as_str();
     let name = args[2].as_str();
     let base = PathBuf::from(args.get(3).map(String::as_str).unwrap_or("/var"));
     let avail = base.join("sv").join(name);
