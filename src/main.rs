@@ -134,6 +134,21 @@ fn open_control_fifo(dir: &Path, epfd: c_int, idx: usize) -> c_int {
     }
 }
 
+fn write_stat(dir: &Path, state: &str, pid: Option<c_int>) {
+    let sup = dir.join("supervise");
+    let _ = fs::create_dir_all(&sup);
+    let _ = fs::write(sup.join("stat"), format!("{state}\n"));
+    let pid_path = sup.join("pid");
+    match pid {
+        Some(p) => {
+            let _ = fs::write(pid_path, format!("{p}\n"));
+        }
+        None => {
+            let _ = fs::remove_file(pid_path);
+        }
+    }
+}
+
 fn build_cmd(bin: &Path, log_file: &Path) -> Command {
     let mut cmd = Command::new(bin);
     cmd.stdin(Stdio::null()).process_group(0);
@@ -200,6 +215,7 @@ fn start_sv(idx: usize, svs: &mut [Sv], pids: &mut HashMap<c_int, usize>, log_di
         svs[idx].pgid = Some(pid);
         svs[idx].restart_at = None;
         pids.insert(pid, idx);
+        write_stat(&svs[idx].dir, "run", Some(pid));
     }
 }
 
@@ -246,7 +262,9 @@ fn register_dir(
         failures: 0,
         restart_at: None,
     });
-    if !is_down {
+    if is_down {
+        write_stat(&svs[idx].dir, "down", None);
+    } else {
         start_sv(idx, svs, pids, log_dir);
     }
 }
@@ -330,11 +348,13 @@ fn reap(svs: &mut [Sv], pids: &mut HashMap<c_int, usize>, log_dir: &Path, stoppi
             svs[idx].run_once = false;
             let finish = svs[idx].dir.join("finish");
             if is_exec(&finish) {
+                write_stat(&svs[idx].dir, "finish", None);
                 let log_file = log_dir.join(format!("{}.log", svs[idx].name));
                 let _ = build_cmd(&finish, &log_file)
                     .arg(exit_code(st).to_string())
                     .status();
             }
+            write_stat(&svs[idx].dir, "down", None);
             if !stopping && !svs[idx].removed && svs[idx].want_up {
                 let shift = svs[idx].failures.min(6);
                 let delay = (250u64 << shift).min(MAX_BACKOFF_MS);
@@ -475,14 +495,28 @@ fn run_ctl(args: &[String]) {
             println!("disabled {name}");
         }
         "status" => {
-            let state = if !active.exists() {
-                "disabled"
-            } else if active.join("down").exists() {
-                "down"
+            if !active.exists() {
+                println!("{name}: disabled");
             } else {
-                "enabled"
-            };
-            println!("{name}: {state}");
+                let sup = active.join("supervise");
+                let st = fs::read_to_string(sup.join("stat"))
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|_| {
+                        if active.join("down").exists() {
+                            "down".into()
+                        } else {
+                            "enabled".into()
+                        }
+                    });
+                let pid = fs::read_to_string(sup.join("pid"))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                match pid {
+                    Some(p) => println!("{name}: {st} (pid {p})"),
+                    None => println!("{name}: {st}"),
+                }
+            }
         }
         "up" => send_fifo(&active, b'u'),
         "down" => send_fifo(&active, b'd'),
