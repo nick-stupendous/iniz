@@ -1,0 +1,8 @@
+#!/bin/sh
+mkdir -p /run/user/1000
+chown 1000:1000 /run/user/1000
+chmod 0700 /run/user/1000
+chgrp input /dev/input/event* /dev/input/mice 2>/dev/null || true
+chmod 0660 /dev/input/event* /dev/input/mice 2>/dev/null || true
+chgrp video /dev/dri/card* /dev/dri/renderD* 2>/dev/null || true
+chmod 0660 /dev/dri/card* /dev/dri/renderD* 2>/dev/null || true

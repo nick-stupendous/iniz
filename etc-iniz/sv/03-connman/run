@@ -1,0 +1,9 @@
+#!/bin/sh
+command -v rfkill >/dev/null 2>&1 && rfkill unblock wifi 2>/dev/null || true
+modprobe iwlwifi 2>/dev/null || true
+i=0
+while [ ! -S /run/dbus/system_bus_socket ] && [ "$i" -lt 25 ]; do
+  sleep 0.2
+  i=$((i + 1))
+done
+exec /usr/sbin/connmand -n

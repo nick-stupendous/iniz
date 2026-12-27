@@ -1,0 +1,7 @@
+#!/bin/sh
+ip link set lo up 2>/dev/null || true
+for dev in /sys/class/net/*; do
+  iface="${dev##*/}"
+  [ "$iface" = "lo" ] && continue
+  ip link set "$iface" up 2>/dev/null || true
+done

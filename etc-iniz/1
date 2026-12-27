@@ -1,0 +1,6 @@
+#!/bin/sh
+/bin/mount -o remount,rw / 2>/dev/null || true
+if [ -r /etc/hostname ]; then
+  read -r HN < /etc/hostname
+  [ -n "$HN" ] && printf '%s\n' "$HN" > /proc/sys/kernel/hostname
+fi

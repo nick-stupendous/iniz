@@ -1,0 +1,12 @@
+#!/bin/sh
+UDEVD="$(command -v udevd || command -v systemd-udevd || true)"
+[ -z "$UDEVD" ] && [ -x /lib/systemd/systemd-udevd ] && UDEVD=/lib/systemd/systemd-udevd
+[ -z "$UDEVD" ] && [ -x /usr/lib/systemd/systemd-udevd ] && UDEVD=/usr/lib/systemd/systemd-udevd
+[ -n "$UDEVD" ] || exit 1
+(
+  sleep 0.2
+  udevadm trigger --subsystem-match=input --action=add 2>/dev/null || true
+  udevadm trigger --subsystem-match=drm --action=add 2>/dev/null || true
+  udevadm settle --timeout=3 2>/dev/null || true
+) &
+exec "$UDEVD"

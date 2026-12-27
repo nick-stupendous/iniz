@@ -1,0 +1,11 @@
+#!/bin/sh
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export TERM=linux
+if [ -r /etc/hostname ]; then
+  read -r HN < /etc/hostname
+  [ -n "$HN" ] && printf '%s\n' "$HN" > /proc/sys/kernel/hostname
+fi
+TARGET_USER="$(awk -F: '$3 >= 1000 && $3 < 65534 && $7 !~ /(nologin|false)$/ { print $1; exit }' /etc/passwd)"
+TARGET_USER="${TARGET_USER:-root}"
+export PS1='\u@\h:\w\$ '
+exec /usr/bin/setsid -w -c /bin/su - "$TARGET_USER" </dev/tty1 >/dev/tty1 2>&1
