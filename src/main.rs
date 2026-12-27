@@ -7,6 +7,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::mem;
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::io::FromRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -78,6 +79,8 @@ unsafe extern "C" {
     fn epoll_wait(epfd: c_int, events: *mut EpollEvent, maxevents: c_int, timeout: c_int) -> c_int;
     fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
     fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+    fn pipe(fds: *mut c_int) -> c_int;
+    fn close(fd: c_int) -> c_int;
     fn killpg(pgrp: c_int, sig: c_int) -> c_int;
 }
 
@@ -144,8 +147,38 @@ fn start_sv(idx: usize, svs: &mut [Sv], pids: &mut HashMap<c_int, usize>, log_di
     if !is_exec(&run_file) {
         return;
     }
-    let log_file = log_dir.join(format!("{}.log", svs[idx].name));
-    if let Ok(child) = build_cmd(&run_file, &log_file).spawn() {
+    let log_run = svs[idx].dir.join("log").join("run");
+    let child_res = if is_exec(&log_run) {
+        let mut fds = [0 as c_int; 2];
+        if unsafe { pipe(fds.as_mut_ptr()) } == 0 {
+            let log_in = unsafe { Stdio::from_raw_fd(fds[0]) };
+            let sv_out = unsafe { Stdio::from_raw_fd(fds[1]) };
+            let _ = Command::new(&log_run)
+                .current_dir(svs[idx].dir.join("log"))
+                .stdin(log_in)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn();
+            Command::new(&run_file)
+                .stdin(Stdio::null())
+                .stdout(sv_out)
+                .stderr(Stdio::null())
+                .process_group(0)
+                .spawn()
+        } else {
+            unsafe {
+                close(fds[0]);
+                close(fds[1]);
+            }
+            let log_file = log_dir.join(format!("{}.log", svs[idx].name));
+            build_cmd(&run_file, &log_file).spawn()
+        }
+    } else {
+        let log_file = log_dir.join(format!("{}.log", svs[idx].name));
+        build_cmd(&run_file, &log_file).spawn()
+    };
+    if let Ok(child) = child_res {
         let pid = child.id() as c_int;
         svs[idx].pgid = Some(pid);
         svs[idx].restart_at = None;
