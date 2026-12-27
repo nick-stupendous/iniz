@@ -493,7 +493,7 @@ fn run_ctl(args: &[String]) {
         std::process::exit(1);
     }
     let name = args[2].as_str();
-    let base = PathBuf::from(args.get(3).map(String::as_str).unwrap_or("/var"));
+    let base = PathBuf::from(args.get(3).map(String::as_str).unwrap_or("/etc/iniz"));
     let avail = base.join("sv").join(name);
     let active = base.join("service").join(name);
     let _ = fs::create_dir_all(base.join("service"));
@@ -555,7 +555,7 @@ fn main() {
         return;
     }
 
-    let base = PathBuf::from(args.get(1).map(String::as_str).unwrap_or("/var"));
+    let base = PathBuf::from(args.get(1).map(String::as_str).unwrap_or("/etc/iniz"));
     let sv_dir = base.join("service");
     let log_dir = base.join("logs");
     let etc_base = if std::process::id() == 1 {
