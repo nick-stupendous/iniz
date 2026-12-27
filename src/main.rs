@@ -81,6 +81,7 @@ unsafe extern "C" {
     fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
     fn pipe(fds: *mut c_int) -> c_int;
     fn close(fd: c_int) -> c_int;
+    fn dup(fd: c_int) -> c_int;
     fn killpg(pgrp: c_int, sig: c_int) -> c_int;
 }
 
@@ -88,6 +89,8 @@ struct Sv {
     name: String,
     dir: PathBuf,
     pgid: Option<c_int>,
+    log_pgid: Option<c_int>,
+    log_write_fd: c_int,
     ctrl_fd: c_int,
     want_up: bool,
     run_once: bool,
@@ -149,28 +152,42 @@ fn start_sv(idx: usize, svs: &mut [Sv], pids: &mut HashMap<c_int, usize>, log_di
     }
     let log_run = svs[idx].dir.join("log").join("run");
     let child_res = if is_exec(&log_run) {
-        let mut fds = [0 as c_int; 2];
-        if unsafe { pipe(fds.as_mut_ptr()) } == 0 {
-            let log_in = unsafe { Stdio::from_raw_fd(fds[0]) };
-            let sv_out = unsafe { Stdio::from_raw_fd(fds[1]) };
-            let _ = Command::new(&log_run)
-                .current_dir(svs[idx].dir.join("log"))
-                .stdin(log_in)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .process_group(0)
-                .spawn();
+        if svs[idx].log_pgid.is_none() {
+            let mut fds = [0 as c_int; 2];
+            if unsafe { pipe(fds.as_mut_ptr()) } == 0 {
+                let log_in = unsafe { Stdio::from_raw_fd(fds[0]) };
+                if let Ok(logger) = Command::new(&log_run)
+                    .current_dir(svs[idx].dir.join("log"))
+                    .stdin(log_in)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .process_group(0)
+                    .spawn()
+                {
+                    svs[idx].log_pgid = Some(logger.id() as c_int);
+                    svs[idx].log_write_fd = fds[1];
+                } else {
+                    unsafe {
+                        close(fds[1]);
+                    }
+                }
+            }
+        }
+        let dup_out = if svs[idx].log_write_fd >= 0 {
+            unsafe { dup(svs[idx].log_write_fd) }
+        } else {
+            -1
+        };
+        if dup_out >= 0 {
+            let sv_out = unsafe { Stdio::from_raw_fd(dup_out) };
+            let sv_err = unsafe { Stdio::from_raw_fd(dup(svs[idx].log_write_fd)) };
             Command::new(&run_file)
                 .stdin(Stdio::null())
                 .stdout(sv_out)
-                .stderr(Stdio::null())
+                .stderr(sv_err)
                 .process_group(0)
                 .spawn()
         } else {
-            unsafe {
-                close(fds[0]);
-                close(fds[1]);
-            }
             let log_file = log_dir.join(format!("{}.log", svs[idx].name));
             build_cmd(&run_file, &log_file).spawn()
         }
@@ -220,6 +237,8 @@ fn register_dir(
         name,
         dir: dir.to_path_buf(),
         pgid: None,
+        log_pgid: None,
+        log_write_fd: -1,
         ctrl_fd,
         want_up: !is_down && !is_once,
         run_once: is_once && !is_down,
@@ -301,6 +320,10 @@ fn reap(svs: &mut [Sv], pids: &mut HashMap<c_int, usize>, log_dir: &Path, stoppi
         let pid = unsafe { waitpid(-1, &mut st, WNOHANG) };
         if pid <= 0 {
             break;
+        }
+        if let Some(pos) = svs.iter().position(|s| s.log_pgid == Some(pid)) {
+            svs[pos].log_pgid = None;
+            continue;
         }
         if let Some(idx) = pids.remove(&pid) {
             svs[idx].pgid = None;
@@ -396,6 +419,24 @@ fn stop_all(svs: &mut [Sv], pids: &mut HashMap<c_int, usize>, log_dir: &Path) {
         }
     }
     reap(svs, pids, log_dir, true);
+    for s in svs.iter_mut() {
+        if s.log_write_fd >= 0 {
+            unsafe {
+                close(s.log_write_fd);
+            }
+            s.log_write_fd = -1;
+        }
+        if let Some(lpgid) = s.log_pgid {
+            unsafe {
+                killpg(lpgid, SIGTERM);
+            }
+        }
+    }
+    let log_deadline = Instant::now() + Duration::from_secs(2);
+    while svs.iter().any(|s| s.log_pgid.is_some()) && Instant::now() < log_deadline {
+        reap(svs, pids, log_dir, true);
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn send_fifo(active: &Path, byte: u8) {
