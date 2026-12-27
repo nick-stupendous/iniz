@@ -565,8 +565,9 @@ fn main() {
     };
     let stage1 = etc_base.join("etc/iniz/1");
     let stage3 = etc_base.join("etc/iniz/3");
+    let pid1_enter_ms = boot::mono_ms();
     if std::process::id() == 1 {
-        println!("=== iniz running as PID 1 ===");
+        println!("INIZ_ENTER_MS={pid1_enter_ms}");
     }
     boot::early_init("/run/iniz");
     let _ = fs::create_dir_all(&sv_dir);
@@ -614,6 +615,10 @@ fn main() {
             register_dir(&dir, epfd, &mut svs, &mut pids, &log_dir);
         }
 
+        if std::process::id() == 1 {
+            let ready_ms = boot::mono_ms();
+            println!("INIZ_READY_MS={ready_ms} (userspace={}ms)", ready_ms.saturating_sub(pid1_enter_ms));
+        }
         let mut events = [EpollEvent { events: 0, data: 0 }; 8];
         loop {
             let n = epoll_wait(epfd, events.as_mut_ptr(), 8, next_timeout(&svs));
