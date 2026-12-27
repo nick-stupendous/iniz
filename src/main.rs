@@ -1,11 +1,11 @@
 mod boot;
-mod plan;
 
+use std::collections::HashMap;
 use std::env;
 use std::ffi::{c_int, c_void};
 use std::fs::{self, OpenOptions};
 use std::mem;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -23,6 +23,7 @@ const SFD_NONBLOCK: c_int = 0o0004000;
 const SFD_CLOEXEC: c_int = 0o2000000;
 const EPOLL_CLOEXEC: c_int = 0o2000000;
 const WNOHANG: c_int = 1;
+const MAX_BACKOFF_MS: u64 = 10_000;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -56,98 +57,131 @@ unsafe extern "C" {
     fn killpg(pgrp: c_int, sig: c_int) -> c_int;
 }
 
-fn spawn_entry(entry: &plan::PlanEntry, log_dir: &Path, pgids: &mut Vec<c_int>) {
-    let Some((prog, args)) = entry.argv.split_first() else {
-        return;
-    };
-    let log_path = log_dir.join(format!("{}.log", entry.name));
-    let mut cmd = Command::new(prog);
-    cmd.args(args).stdin(Stdio::null()).process_group(0);
+struct Sv {
+    name: String,
+    run_file: PathBuf,
+    pgid: Option<c_int>,
+    failures: u32,
+    restart_at: Option<Instant>,
+}
 
-    if let Ok(out) = OpenOptions::new().create(true).append(true).open(&log_path) {
+fn is_exec(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
+fn build_cmd(run_file: &Path, log_file: &Path) -> Command {
+    let mut cmd = Command::new(run_file);
+    cmd.stdin(Stdio::null()).process_group(0);
+    if let Ok(out) = OpenOptions::new().create(true).append(true).open(log_file) {
         if let Ok(err) = out.try_clone() {
             cmd.stdout(Stdio::from(out)).stderr(Stdio::from(err));
         }
     }
+    cmd
+}
 
-    match entry.kind {
-        plan::Kind::Oneshot => {
-            let _ = cmd.status();
-        }
-        plan::Kind::Daemon => {
-            if let Ok(child) = cmd.spawn() {
-                pgids.push(child.id() as c_int);
-            }
-        }
+fn start_sv(idx: usize, svs: &mut [Sv], pids: &mut HashMap<c_int, usize>, log_dir: &Path) {
+    let log_file = log_dir.join(format!("{}.log", svs[idx].name));
+    if let Ok(child) = build_cmd(&svs[idx].run_file, &log_file).spawn() {
+        let pid = child.id() as c_int;
+        svs[idx].pgid = Some(pid);
+        svs[idx].restart_at = None;
+        pids.insert(pid, idx);
     }
 }
 
-fn reap_zombies(pgids: &mut Vec<c_int>) {
+fn reap(svs: &mut [Sv], pids: &mut HashMap<c_int, usize>, stopping: bool) {
     let mut st = 0;
     loop {
         let pid = unsafe { waitpid(-1, &mut st, WNOHANG) };
         if pid <= 0 {
             break;
         }
-        pgids.retain(|&p| p != pid);
+        if let Some(idx) = pids.remove(&pid) {
+            svs[idx].pgid = None;
+            if !stopping {
+                let shift = svs[idx].failures.min(6);
+                let delay = (250u64 << shift).min(MAX_BACKOFF_MS);
+                svs[idx].failures = svs[idx].failures.saturating_add(1);
+                svs[idx].restart_at = Some(Instant::now() + Duration::from_millis(delay));
+            }
+        }
     }
 }
 
-fn shutdown_all(pgids: &mut Vec<c_int>) {
-    for &pgid in pgids.iter() {
-        unsafe {
-            killpg(pgid, SIGTERM);
+fn next_timeout(svs: &[Sv]) -> c_int {
+    let now = Instant::now();
+    svs.iter()
+        .filter_map(|s| s.restart_at.map(|at| at.saturating_duration_since(now)))
+        .min()
+        .map(|d| d.as_millis().min(i32::MAX as u128) as c_int)
+        .unwrap_or(-1)
+}
+
+fn stop_all(svs: &mut [Sv], pids: &mut HashMap<c_int, usize>) {
+    for s in svs.iter() {
+        if let Some(pgid) = s.pgid {
+            unsafe {
+                killpg(pgid, SIGTERM);
+            }
         }
     }
     let deadline = Instant::now() + Duration::from_secs(5);
-    while !pgids.is_empty() && Instant::now() < deadline {
-        reap_zombies(pgids);
+    while !pids.is_empty() && Instant::now() < deadline {
+        reap(svs, pids, true);
         thread::sleep(Duration::from_millis(50));
     }
-    for &pgid in pgids.iter() {
-        unsafe {
-            killpg(pgid, SIGKILL);
+    for s in svs.iter() {
+        if let Some(pgid) = s.pgid {
+            unsafe {
+                killpg(pgid, SIGKILL);
+            }
         }
     }
-    reap_zombies(pgids);
+    reap(svs, pids, true);
 }
 
 fn run_ctl(args: &[String]) {
-    let cmd = args.get(1).map(String::as_str).unwrap_or("plan");
-    let base = PathBuf::from(args.get(3).map(String::as_str).unwrap_or("/run/iniz"));
+    if args.len() < 3 {
+        eprintln!("usage: inizctl <enable|disable|status> <sv> [base_dir]");
+        std::process::exit(1);
+    }
+    let cmd = args[1].as_str();
+    let name = args[2].as_str();
+    let base = PathBuf::from(args.get(3).map(String::as_str).unwrap_or("/var"));
+    let avail = base.join("sv").join(name);
+    let active = base.join("service").join(name);
+    let _ = fs::create_dir_all(base.join("service"));
+
     match cmd {
-        "enable" | "disable" | "status" => {
-            let Some(name) = args.get(2) else {
-                eprintln!("usage: inizctl <enable|disable|status> <service> [base_dir]");
+        "enable" => {
+            if !is_exec(&avail.join("run")) {
+                eprintln!("missing executable: {}", avail.join("run").display());
                 std::process::exit(1);
-            };
-            let avail = base.join("sv").join(name);
-            let active = base.join("service").join(name);
-            let _ = fs::create_dir_all(base.join("service"));
-            match cmd {
-                "enable" => {
-                    let _ = fs::remove_file(&active);
-                    symlink(&avail, &active).expect("create service symlink");
-                    println!("enabled {name}");
-                }
-                "disable" => {
-                    let _ = fs::remove_file(&active);
-                    println!("disabled {name}");
-                }
-                _ => {
-                    let state = if active.exists() { "enabled" } else { "disabled" };
-                    println!("{name}: {state}");
-                }
             }
+            let _ = fs::remove_file(&active);
+            symlink(&avail, &active).expect("symlink service");
+            println!("enabled {name}");
+        }
+        "disable" => {
+            let _ = fs::remove_file(&active);
+            println!("disabled {name}");
+        }
+        "status" => {
+            let state = if !active.exists() {
+                "disabled"
+            } else if active.join("down").exists() {
+                "down"
+            } else {
+                "enabled"
+            };
+            println!("{name}: {state}");
         }
         _ => {
-            let sample = [plan::PlanEntry {
-                kind: plan::Kind::Daemon,
-                name: "hello".into(),
-                argv: vec!["/bin/sleep".into(), "60".into()],
-            }];
-            plan::write_plan(&base.join("plan.bin"), &sample).expect("write plan.bin");
-            println!("wrote {}", base.join("plan.bin").display());
+            eprintln!("usage: inizctl <enable|disable|status> <sv> [base_dir]");
+            std::process::exit(1);
         }
     }
 }
@@ -159,19 +193,44 @@ fn main() {
         return;
     }
 
-    let run_dir = args.get(1).map(String::as_str).unwrap_or("/run/iniz");
-    let run_path = Path::new(run_dir);
-    let log_dir = run_path.join("logs");
-    boot::early_init(run_dir);
+    let base = PathBuf::from(args.get(1).map(String::as_str).unwrap_or("/var"));
+    let sv_dir = base.join("service");
+    let log_dir = base.join("logs");
+    boot::early_init("/run/iniz");
     let _ = fs::create_dir_all(&log_dir);
 
-    let mut pgids = Vec::new();
-    if let Ok(raw) = fs::read(run_path.join("plan.bin")) {
-        if let Ok(entries) = plan::read_plan(&raw) {
-            for entry in &entries {
-                spawn_entry(entry, &log_dir, &mut pgids);
-            }
+    let mut dirs: Vec<PathBuf> = fs::read_dir(&sv_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    dirs.sort();
+
+    let mut svs: Vec<Sv> = Vec::new();
+    let mut pids: HashMap<c_int, usize> = HashMap::new();
+
+    for dir in dirs {
+        let Some(name) = dir.file_name().map(|s| s.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        let run_file = dir.join("run");
+        if !is_exec(&run_file) || dir.join("down").exists() {
+            continue;
         }
+        if dir.join("once").exists() {
+            let _ = build_cmd(&run_file, &log_dir.join(format!("{name}.log"))).status();
+            continue;
+        }
+        let idx = svs.len();
+        svs.push(Sv {
+            name,
+            run_file,
+            pgid: None,
+            failures: 0,
+            restart_at: None,
+        });
+        start_sv(idx, &mut svs, &mut pids, &log_dir);
     }
 
     unsafe {
@@ -189,19 +248,25 @@ fn main() {
 
         let mut events = [EpollEvent { events: 0, data: 0 }; 8];
         loop {
-            let n = epoll_wait(epfd, events.as_mut_ptr(), 8, -1);
+            let n = epoll_wait(epfd, events.as_mut_ptr(), 8, next_timeout(&svs));
             for _ in 0..n.max(0) {
                 let mut info: SignalfdSiginfo = mem::zeroed();
                 let sz = mem::size_of::<SignalfdSiginfo>();
                 while read(sfd, (&mut info as *mut SignalfdSiginfo).cast(), sz) == sz as isize {
                     match info.ssi_signo as c_int {
-                        SIGCHLD => reap_zombies(&mut pgids),
+                        SIGCHLD => reap(&mut svs, &mut pids, false),
                         SIGTERM | SIGINT => {
-                            shutdown_all(&mut pgids);
+                            stop_all(&mut svs, &mut pids);
                             return;
                         }
                         _ => {}
                     }
+                }
+            }
+            let now = Instant::now();
+            for idx in 0..svs.len() {
+                if svs[idx].restart_at.is_some_and(|at| now >= at) {
+                    start_sv(idx, &mut svs, &mut pids, &log_dir);
                 }
             }
         }
