@@ -543,8 +543,16 @@ fn main() {
     let base = PathBuf::from(args.get(1).map(String::as_str).unwrap_or("/var"));
     let sv_dir = base.join("service");
     let log_dir = base.join("logs");
-    let stage1 = base.join("etc/iniz/1");
-    let stage3 = base.join("etc/iniz/3");
+    let etc_base = if std::process::id() == 1 {
+        Path::new("/")
+    } else {
+        base.as_path()
+    };
+    let stage1 = etc_base.join("etc/iniz/1");
+    let stage3 = etc_base.join("etc/iniz/3");
+    if std::process::id() == 1 {
+        println!("=== iniz running as PID 1 ===");
+    }
     boot::early_init("/run/iniz");
     let _ = fs::create_dir_all(&sv_dir);
     let _ = fs::create_dir_all(&log_dir);
