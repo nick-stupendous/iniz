@@ -644,7 +644,12 @@ fn main() {
         return;
     }
 
-    let base = PathBuf::from(args.get(1).map(String::as_str).unwrap_or("/etc/iniz"));
+    let base = PathBuf::from(
+        args.get(1)
+            .map(String::as_str)
+            .filter(|a| a.starts_with('/'))
+            .unwrap_or("/etc/iniz"),
+    );
     let sv_dir = base.join("service");
     let log_dir = base.join("logs");
     let etc_base = if std::process::id() == 1 {
