@@ -431,14 +431,15 @@ fn stop_all(svs: &mut [Sv], pids: &mut HashMap<c_int, usize>, log_dir: &Path) {
     for s in svs.iter() {
         if let Some(pgid) = s.pgid {
             unsafe {
+                killpg(pgid, SIGHUP);
                 killpg(pgid, SIGTERM);
             }
         }
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_millis(500);
     while !pids.is_empty() && Instant::now() < deadline {
         reap(svs, pids, log_dir, true);
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(10));
     }
     for s in svs.iter() {
         if let Some(pgid) = s.pgid {
