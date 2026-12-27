@@ -516,10 +516,10 @@ fn stop_all(svs: &mut [Sv], pids: &mut HashMap<c_int, usize>, log_dir: &Path) {
         terminate_sv(s, SIGHUP);
         terminate_sv(s, SIGTERM);
     }
-    let deadline = Instant::now() + Duration::from_millis(500);
+    let deadline = Instant::now() + Duration::from_millis(50);
     while any_active(svs, pids) && Instant::now() < deadline {
         reap(svs, pids, log_dir, true);
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(5));
     }
     for s in svs.iter() {
         terminate_sv(s, SIGKILL);
@@ -538,10 +538,10 @@ fn stop_all(svs: &mut [Sv], pids: &mut HashMap<c_int, usize>, log_dir: &Path) {
             }
         }
     }
-    let log_deadline = Instant::now() + Duration::from_millis(500);
+    let log_deadline = Instant::now() + Duration::from_millis(50);
     while svs.iter().any(|s| s.log_pgid.is_some()) && Instant::now() < log_deadline {
         reap(svs, pids, log_dir, true);
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -731,7 +731,7 @@ fn main() {
                                 run_stage_bounded(
                                     &stage3,
                                     &log_dir.join("stage3.log"),
-                                    Duration::from_secs(5),
+                                    Duration::from_millis(250),
                                 );
                                 if std::process::id() == 1 {
                                     sync();
