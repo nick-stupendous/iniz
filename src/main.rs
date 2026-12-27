@@ -300,9 +300,12 @@ fn handle_control(
                     svs[idx].run_once = false;
                     svs[idx].restart_at = None;
                     if let Some(pgid) = svs[idx].pgid {
+                        write_stat(&svs[idx].dir, "stopping", Some(pgid));
                         unsafe {
                             killpg(pgid, SIGTERM);
                         }
+                    } else {
+                        write_stat(&svs[idx].dir, "down", None);
                     }
                 }
                 b'o' => {
@@ -540,9 +543,14 @@ fn main() {
     let base = PathBuf::from(args.get(1).map(String::as_str).unwrap_or("/var"));
     let sv_dir = base.join("service");
     let log_dir = base.join("logs");
+    let stage1 = base.join("etc/iniz/1");
+    let stage3 = base.join("etc/iniz/3");
     boot::early_init("/run/iniz");
     let _ = fs::create_dir_all(&sv_dir);
     let _ = fs::create_dir_all(&log_dir);
+    if is_exec(&stage1) {
+        let _ = build_cmd(&stage1, &log_dir.join("stage1.log")).status();
+    }
 
     unsafe {
         let mut mask = SigSet { val: [0; 16] };
@@ -595,6 +603,9 @@ fn main() {
                             SIGCHLD => reap(&mut svs, &mut pids, &log_dir, false),
                             SIGTERM | SIGINT => {
                                 stop_all(&mut svs, &mut pids, &log_dir);
+                                if is_exec(&stage3) {
+                                    let _ = build_cmd(&stage3, &log_dir.join("stage3.log")).status();
+                                }
                                 return;
                             }
                             _ => {}
